@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 import FreeCAD
 import FreeCADGui
+from freecad.nestingworkbench import nw_logger
 from freecad.nestingworkbench.Tools.Exporter import exporter
-from freecad.nestingworkbench.ui_helpers import QT_TRANSLATE_NOOP
+from freecad.nestingworkbench.ui_helpers import QT_TRANSLATE_NOOP, make_checkbox, rich_tooltip
+from freecad.nestingworkbench.constants import PROP_SHOW_BOUNDS
 from freecad.nestingworkbench.freecad_helpers import is_layout_group
 from PySide import QtWidgets
 import os
@@ -10,14 +12,26 @@ import os
 _SELECT_DIR_TITLE = QT_TRANSLATE_NOOP("ExportSheetsCommand", "Select Export Directory")
 _EXPORT_OPTIONS_TITLE = QT_TRANSLATE_NOOP("ExportSheetsCommand", "Export Options")
 _DELETE_2D_VIEWS_TEXT = QT_TRANSLATE_NOOP("ExportSheetsCommand", "Delete 2D Views after DXF Export")
+_DELETE_2D_VIEWS_TOOLTIP = QT_TRANSLATE_NOOP(
+    "ExportSheetsCommand", "Deletes the temporary 2D views created for the DXF export once it finishes.")
+_INCLUDE_BOUNDS_TEXT = QT_TRANSLATE_NOOP("ExportSheetsCommand", "Include part bounds")
+_INCLUDE_BOUNDS_TOOLTIP = QT_TRANSLATE_NOOP(
+    "ExportSheetsCommand", "Also writes each part's bound (the spacing outline used while "
+    "nesting) on its own layer, in the DXF part bounds color from Nesting Settings. "
+    "Starts checked when this layout was nested with Show Bounds on.")
+
 
 class ExportSheetsCommand:
-    """The command to export each sheet as an SVG file."""
+    """The command to export each sheet as a DXF file."""
     def GetResources(self):
+        tr = QtWidgets.QApplication.translate
         return {
             'Pixmap': 'Nesting_DXF_Icon.svg',
-            'MenuText': QT_TRANSLATE_NOOP('ExportSheetsCommand', 'Export Sheets as DXF'),
-            'ToolTip': QT_TRANSLATE_NOOP('ExportSheetsCommand', 'Exports each sheet in the layout to a separate DXF file.')
+            'MenuText': tr('ExportSheetsCommand', 'Export Sheets as DXF'),
+            'ToolTip': rich_tooltip(
+                'ExportSheetsCommand',
+                QT_TRANSLATE_NOOP('ExportSheetsCommand', 'Exports each sheet in the selected layout to its own DXF file.\nSelect a Layout group first.\nInkscape: tick "Gcodetools compatible point import" in its DXF import options, or some edges are missing.'),
+            ),
         }
 
     def Activated(self):
@@ -30,7 +44,7 @@ class ExportSheetsCommand:
                 layout_group = selected
 
         if not layout_group:
-            FreeCAD.Console.PrintMessage("Please select a layout group to export.\n")
+            nw_logger.info("Please select a layout group to export.")
             return
 
         tr = QtWidgets.QApplication.translate
@@ -47,9 +61,9 @@ class ExportSheetsCommand:
             if created_default:
                 try:
                     os.rmdir(default_export_dir)  # only succeeds while still empty
-                except OSError:
+                except OSError as e:
                     # Directory not empty (files were exported) — keep it.
-                    pass
+                    nw_logger.debug(f"[ExportSheetsCommand] rmdir failed: {e}")
 
         export_dir = QtWidgets.QFileDialog.getExistingDirectory(
             None, tr("ExportSheetsCommand", _SELECT_DIR_TITLE), default_export_dir
@@ -71,9 +85,18 @@ class ExportSheetsCommand:
         dialog = QtWidgets.QDialog()
         dialog.setWindowTitle(tr("ExportSheetsCommand", _EXPORT_OPTIONS_TITLE))
         layout = QtWidgets.QVBoxLayout(dialog)
-        checkbox = QtWidgets.QCheckBox(tr("ExportSheetsCommand", _DELETE_2D_VIEWS_TEXT))
-        checkbox.setChecked(True)
+        checkbox = make_checkbox(
+            tr("ExportSheetsCommand", _DELETE_2D_VIEWS_TEXT),
+            checked=True,
+            tooltip=rich_tooltip("ExportSheetsCommand", _DELETE_2D_VIEWS_TOOLTIP)
+        )
         layout.addWidget(checkbox)
+        bounds_checkbox = make_checkbox(
+            tr("ExportSheetsCommand", _INCLUDE_BOUNDS_TEXT),
+            checked=getattr(layout_group, PROP_SHOW_BOUNDS, False) is True,
+            tooltip=rich_tooltip("ExportSheetsCommand", _INCLUDE_BOUNDS_TOOLTIP)
+        )
+        layout.addWidget(bounds_checkbox)
         button_box = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
         layout.addWidget(button_box)
         button_box.accepted.connect(dialog.accept)
@@ -82,7 +105,8 @@ class ExportSheetsCommand:
         if dialog.exec_() == QtWidgets.QDialog.Accepted:
             delete_generated = checkbox.isChecked()
             exporter_instance = exporter.SheetExporter(layout_group=layout_group)
-            exporter_instance.export_sheets(export_dir=export_dir, delete_generated_objects=delete_generated)
+            exporter_instance.export_sheets(export_dir=export_dir, delete_generated_objects=delete_generated,
+                                            include_bounds=bounds_checkbox.isChecked())
         else:
             _discard_default()
 

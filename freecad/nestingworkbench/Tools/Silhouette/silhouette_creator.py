@@ -11,25 +11,38 @@ Supports two methods:
 
 import FreeCAD
 import Part
-from ..Nesting.algorithms.shape_processor import get_2d_profile_from_obj
-from ...freecad_helpers import get_nested_containers
+from freecad.nestingworkbench import nw_logger
+from ..Nesting.shape_processor import get_2d_profile_from_obj
+from ... import back_side
+from ...freecad_helpers import get_nested_containers, world_shape
 
 SILHOUETTE_COLOR = (0.2, 0.6, 1.0)   # light blue
 SILHOUETTE_TRANSPARENCY = 50
 SILHOUETTE_LINE_WIDTH = 2.0
+_BBOX_CONTAIN_TOL_MM = 1e-4  # slack for float noise when testing bbox containment
 
 def _apply_silhouette_style(view_object):
     view_object.ShapeColor = SILHOUETTE_COLOR
     view_object.Transparency = SILHOUETTE_TRANSPARENCY
     view_object.LineWidth = SILHOUETTE_LINE_WIDTH
 
-def create_cross_section(obj, cut_height=None):
-    """Cut *obj* with a horizontal plane at *cut_height* (Z height, None=midpoint), returning a 2D Face."""
+def create_cross_section(obj, cut_height=None, frame=None):
+    """Cut *obj* with a horizontal plane at *cut_height* (Z height, None=midpoint), returning a 2D Face.
+
+    Args:
+        obj: The FreeCAD object to cross-section.
+        cut_height: Z height to cut at, or None for midpoint.
+        frame: A FreeCAD.Placement to express the result in, or None for world.
+    """
     try:
-        shape = obj.Shape
+        shape = world_shape(obj)
+        if frame is not None:
+            # The silhouette is shown inside a container with this global placement:
+            # express the shape in that frame, or the container places it twice (UPD-017).
+            shape.Placement = frame.inverse().multiply(shape.Placement)
         
         if shape.isNull():
-            FreeCAD.Console.PrintWarning(f"[CrossSection] Shape is null for '{obj.Label}'\n")
+            nw_logger.warn(f"[CrossSection] Shape is null for '{obj.Label}'")
             return None
         
         # Get bounding box to determine cut height
@@ -44,7 +57,7 @@ def create_cross_section(obj, cut_height=None):
         wires = shape.slice(cutting_direction, cut_height)
         
         if not wires:
-            FreeCAD.Console.PrintWarning(f"[Silhouette] No cross-section at Z={cut_height:.2f} for '{obj.Label}'\n")
+            nw_logger.warn(f"[Silhouette] No cross-section at Z={cut_height:.2f} for '{obj.Label}'")
             return None
         
         # Convert wires to faces
@@ -55,10 +68,10 @@ def create_cross_section(obj, cut_height=None):
                     face = Part.Face(wire)
                     faces.append(face)
                 except Exception as e:
-                    FreeCAD.Console.PrintWarning(f"[CrossSection] Could not make face from wire: {e}\n")
+                    nw_logger.warn(f"[CrossSection] Could not make face from wire: {e}")
         
         if not faces:
-            FreeCAD.Console.PrintWarning(f"[CrossSection] No closed wires found for '{obj.Label}'\n")
+            nw_logger.warn(f"[CrossSection] No closed wires found for '{obj.Label}'")
             return None
         
         # Sort faces by Area descending
@@ -71,8 +84,8 @@ def create_cross_section(obj, cut_height=None):
             is_hole = False
             for idx, outer in enumerate(outer_faces):
                 outer_bb = outer.BoundBox
-                if (bb.XMin >= outer_bb.XMin - 1e-4 and bb.XMax <= outer_bb.XMax + 1e-4 and
-                    bb.YMin >= outer_bb.YMin - 1e-4 and bb.YMax <= outer_bb.YMax + 1e-4):
+                if (bb.XMin >= outer_bb.XMin - _BBOX_CONTAIN_TOL_MM and bb.XMax <= outer_bb.XMax + _BBOX_CONTAIN_TOL_MM and
+                    bb.YMin >= outer_bb.YMin - _BBOX_CONTAIN_TOL_MM and bb.YMax <= outer_bb.YMax + _BBOX_CONTAIN_TOL_MM):
                     try:
                         # BoundBox containment is only a pre-filter: a separate body can
                         # sit inside another's bbox (an island in a hole, a piece in a
@@ -86,9 +99,9 @@ def create_cross_section(obj, cut_height=None):
                     except Exception as e:
                         # Can't tell hole from island without the boolean op, and
                         # appending the face as a body would fill the hole in.
-                        FreeCAD.Console.PrintError(
+                        nw_logger.error(
                             f"[CrossSection] Could not cut a hole out of '{obj.Label}': {e}. "
-                            f"No silhouette created rather than one with the hole filled in.\n"
+                            f"No silhouette created rather than one with the hole filled in."
                         )
                         return None
             if not is_hole:
@@ -107,7 +120,7 @@ def create_cross_section(obj, cut_height=None):
         return result
         
     except Exception as e:
-        FreeCAD.Console.PrintError(f"[CrossSection] Error for '{obj.Label}': {e}\n")
+        nw_logger.error(f"[CrossSection] Error for '{obj.Label}': {e}")
         return None
 
 def is_valid_shape_object(obj):
@@ -142,14 +155,15 @@ def is_valid_shape_object(obj):
     
     return True, "Valid"
 
-def create_silhouette(obj, up_direction="Z+"):
-    """Project *obj* onto the XY plane along *up_direction* (e.g. 'Z+', 'Y-'), returning a 2D Face."""
+def create_silhouette(obj, up_vector=None):
+    """Project *obj* onto the XY plane along *up_vector* (a FreeCAD.Vector, default
+    (0, 0, 1)), returning a 2D Face."""
     try:
         # Use existing projection function to get Shapely polygon
-        shapely_polygon = get_2d_profile_from_obj(obj, up_direction)
+        shapely_polygon = get_2d_profile_from_obj(obj, up_vector)
         
         if shapely_polygon is None or shapely_polygon.is_empty:
-            FreeCAD.Console.PrintError(f"Failed to create silhouette for '{obj.Label}': Empty projection\n")
+            nw_logger.error(f"Failed to create silhouette for '{obj.Label}': Empty projection")
             return None
         
         # Convert Shapely polygon to FreeCAD face
@@ -157,7 +171,7 @@ def create_silhouette(obj, up_direction="Z+"):
         return face
         
     except Exception as e:
-        FreeCAD.Console.PrintError(f"Failed to create silhouette for '{obj.Label}': {e}\n")
+        nw_logger.error(f"Failed to create silhouette for '{obj.Label}': {e}")
         return None
 
 def shapely_to_fc_face(shapely_polygon):
@@ -201,7 +215,7 @@ def shapely_to_fc_face(shapely_polygon):
                 hole_face = Part.Face(hole_wire)
                 face = face.cut(hole_face)
             except Exception as e:
-                FreeCAD.Console.PrintWarning(f"Could not cut hole: {e}\n")
+                nw_logger.warn(f"Could not cut hole: {e}")
     
     return face
 
@@ -216,10 +230,10 @@ def _find_valid_part_in_container(container):
                     return child
     return None
 
-def _compute_silhouette_face(part_obj, cut_height=None, method="cross_section"):
+def _compute_silhouette_face(part_obj, cut_height=None, method="cross_section", frame=None):
     """Compute the silhouette face using either cross_section or projection."""
     if method == "cross_section":
-        return create_cross_section(part_obj, cut_height)
+        return create_cross_section(part_obj, cut_height, frame)
     return create_silhouette(part_obj)
 
 def _create_silhouette_object(doc, label_base, silhouette_face, parent_container=None):
@@ -251,7 +265,7 @@ def create_silhouettes_for_layout(doc, layout_group, cut_height=None, method="cr
     all_silhouettes = []
     sheets_processed = set()
     
-    FreeCAD.Console.PrintMessage(f"[Silhouette] Processing Layout '{layout_group.Label}'...\n")
+    nw_logger.info(f"[Silhouette] Processing Layout '{layout_group.Label}'...")
     
     # Traverse layout → sheets → shapes groups → containers
     for sheet_group in layout_group.Group:
@@ -275,25 +289,30 @@ def create_silhouettes_for_layout(doc, layout_group, cut_height=None, method="cr
                 try:
                     doc.removeObject(old_outline.Name)
                 except Exception as e:
-                    FreeCAD.Console.PrintWarning(f"[Silhouette] Could not remove old outline '{old_outline.Label}': {e}\n")
+                    nw_logger.warn(f"[Silhouette] Could not remove old outline '{old_outline.Label}': {e}")
             
             part_obj = _find_valid_part_in_container(container)
             if part_obj is None:
                 continue
             
             try:
-                silhouette_face = _compute_silhouette_face(part_obj, cut_height, method)
+                silhouette_face = _compute_silhouette_face(part_obj, cut_height, method, container.getGlobalPlacement())
                 if silhouette_face is None:
-                    FreeCAD.Console.PrintWarning(f"[Silhouette] Could not create silhouette for '{container.Label}'\n")
+                    nw_logger.warn(f"[Silhouette] Could not create silhouette for '{container.Label}'")
                     continue
                 
                 silhouette_obj = _create_silhouette_object(doc, container.Label, silhouette_face, container)
                 all_silhouettes.append(silhouette_obj)
             except Exception as e:
-                FreeCAD.Console.PrintError(f"[Silhouette] Error for '{container.Label}': {e}\n")
+                nw_logger.error(f"[Silhouette] Error for '{container.Label}': {e}")
                 continue
-    
-    FreeCAD.Console.PrintMessage(f"[Silhouette] Created {len(all_silhouettes)} silhouettes across {len(sheets_processed)} sheets\n")
+
+        try:
+            back_side.refresh_back_outlines(doc, sheet_group)
+        except Exception as e:
+            nw_logger.error(f"[Silhouette] Back side of '{sheet_group.Label}': {e}")
+
+    nw_logger.info(f"[Silhouette] Created {len(all_silhouettes)} silhouettes across {len(sheets_processed)} sheets")
     
     return all_silhouettes
 
@@ -315,17 +334,17 @@ def is_nested_container(obj):
 def create_silhouette_for_container(doc, container, cut_height=None, method="cross_section"):
     """Create a silhouette for the part inside *container* (placed inside alongside the part)."""
     if not is_nested_container(container):
-        FreeCAD.Console.PrintWarning(f"[Silhouette] '{container.Label}' is not a nested container\n")
+        nw_logger.warn(f"[Silhouette] '{container.Label}' is not a nested container")
         return None
     
     part_obj = _find_valid_part_in_container(container)
     if part_obj is None:
-        FreeCAD.Console.PrintWarning(f"[Silhouette] No part object found in '{container.Label}'\n")
+        nw_logger.warn(f"[Silhouette] No part object found in '{container.Label}'")
         return None
     
-    silhouette_face = _compute_silhouette_face(part_obj, cut_height, method)
+    silhouette_face = _compute_silhouette_face(part_obj, cut_height, method, container.getGlobalPlacement())
     if silhouette_face is None:
-        FreeCAD.Console.PrintWarning(f"[Silhouette] Could not create silhouette for '{container.Label}'\n")
+        nw_logger.warn(f"[Silhouette] Could not create silhouette for '{container.Label}'")
         return None
     
     return _create_silhouette_object(doc, container.Label, silhouette_face, container)
@@ -334,12 +353,13 @@ def create_silhouette_for_part(doc, part_obj, parent_container=None, cut_height=
     """Create a silhouette for *part_obj*, placed in *parent_container* or at document root."""
     is_valid, reason = is_valid_shape_object(part_obj)
     if not is_valid:
-        FreeCAD.Console.PrintWarning(f"[Silhouette] '{part_obj.Label}' is not valid: {reason}\n")
+        nw_logger.warn(f"[Silhouette] '{part_obj.Label}' is not valid: {reason}")
         return None
     
-    silhouette_face = _compute_silhouette_face(part_obj, cut_height, method)
+    frame = parent_container.getGlobalPlacement() if parent_container is not None else None
+    silhouette_face = _compute_silhouette_face(part_obj, cut_height, method, frame)
     if silhouette_face is None:
-        FreeCAD.Console.PrintWarning(f"[Silhouette] Could not create silhouette for '{part_obj.Label}'\n")
+        nw_logger.warn(f"[Silhouette] Could not create silhouette for '{part_obj.Label}'")
         return None
     
     return _create_silhouette_object(doc, part_obj.Label, silhouette_face, parent_container)

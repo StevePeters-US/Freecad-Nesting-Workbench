@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-# freecad/nestingworkbench/Tools/Nesting/algorithms/shape_processor.py
+# freecad/nestingworkbench/Tools/Nesting/shape_processor.py
 
 """
 This module contains functions for processing FreeCAD shapes to prepare them
@@ -9,41 +9,62 @@ buffered boundaries.
 
 import FreeCAD
 import Part
-from ....freecad_helpers import get_up_direction_rotation
+from ...freecad_helpers import get_up_vector_rotation, world_shape
+from ... import nw_logger
 
 
 class EdgeOnProfileError(ValueError):
     """A flat object seen edge-on from the chosen up direction has no 2D area."""
 
 
-def _require_area(poly, obj, up_direction):
+def _require_area(poly, obj, up_vector):
     if poly.is_empty or poly.area < 1e-6:
         raise EdgeOnProfileError(
-            f"'{obj.Label}' has no area seen from up direction {up_direction}: "
+            f"'{obj.Label}' has no area seen from up vector {up_vector}: "
             f"it is flat and viewed edge-on. Choose the up direction along its normal."
         )
 
 
-def get_2d_profile_from_obj(obj, up_direction="Z+", tessellation_quality=0.1, simplification=1.0, verbose=False):
+def _sketch_wires_to_polygon(obj, wires):
+    """A sketch's wires as one polygon: the largest loop is the outline, the rest are holes.
+
+    Wire order in sketch.Shape is not outline-first, and reading Wires[0] alone dropped
+    every hole (ISK-001). A loop outside the outline means the sketch holds several
+    parts, which nest as one only by accident, so it is refused by name.
+    """
+    from shapely.geometry import Polygon as ShapelyPolygon
+    rings = [r for r in (discretize_ring(w, 0.01) for w in wires) if r]
+    if not rings:
+        raise ValueError(f"Sketch '{obj.Label}' contains no usable wires.")
+    rings.sort(key=lambda r: ShapelyPolygon(r).area, reverse=True)
+    outline = ShapelyPolygon(rings[0])
+    strays = [r for r in rings[1:] if not outline.contains(ShapelyPolygon(r).representative_point())]
+    if strays and outline.area > 0:
+        raise ValueError(
+            f"Sketch '{obj.Label}' holds {len(strays) + 1} separate outlines; "
+            f"nesting needs one part per sketch."
+        )
+    return ShapelyPolygon(rings[0], rings[1:])
+
+
+def get_2d_profile_from_obj(obj, up_vector=None, tessellation_quality=0.1, simplification=1.0, verbose=False):
     """
     Extracts a usable 2D profile from a FreeCAD object by projecting it onto the XY plane.
     This captures the full silhouette of the shape from the specified viewing direction.
     
     Args:
         obj: FreeCAD object to extract profile from
-        up_direction: Which direction should be treated as "up" when projecting to 2D.
-                      One of "Z+", "Z-", "Y+", "Y-", "X+", "X-" (default: "Z+")
+        up_vector: A FreeCAD.Vector giving the part's local "up" direction, or None.
         tessellation_quality: Max deviation for meshing (mm).
         simplification: Tolerance for simplifying the polygon (mm). Applied early to reduce point count.
     """
-    # Get shape in world coordinates (apply source object's placement)
-    shape = obj.Shape.copy()
-    if obj.Placement and not obj.Placement.isIdentity():
-        shape.transformShape(obj.Placement.Matrix)
+    # World shape includes the object's own Placement and any parents'
+    # placement (PartDesign Body, App::Part; GLB-001).
+    shape = world_shape(obj)
     
     # If we need to rotate the shape to align the up direction with Z+
-    rotation = get_up_direction_rotation(up_direction)
-    needs_rotation = up_direction != "Z+" and up_direction is not None
+    rotation = get_up_vector_rotation(up_vector)
+    needs_rotation = not rotation.isIdentity()
     
     if needs_rotation:
         # Rotate the shape around its center
@@ -57,7 +78,7 @@ def get_2d_profile_from_obj(obj, up_direction="Z+", tessellation_quality=0.1, si
         placement = FreeCAD.Placement(FreeCAD.Vector(0, 0, 0), rotation, center)
         shape.transformShape(placement.Matrix)
         if verbose:
-            FreeCAD.Console.PrintMessage(f"  -> Rotated shape for up_direction={up_direction}\n")
+            nw_logger.info(f"  -> Rotated shape for up_vector={up_vector}")
     
     # Always center the shape using bounding box center (for both rotated and non-rotated)
     bb = shape.BoundBox
@@ -68,26 +89,12 @@ def get_2d_profile_from_obj(obj, up_direction="Z+", tessellation_quality=0.1, si
     )
     shape.translate(translation)
 
-    # Special case for sketches - already 2D
+    # Special case for sketches - already 2D. Every closed loop counts: the
+    # largest is the outline, the others its holes (ISK-001).
     if obj.isDerivedFrom("Sketcher::SketchObject"):
-        if shape.Wires:
-            try:
-                # Discretize sketch wire to points
-                w = shape.Wires[0]
-                # Default deflection for sketches?
-                pts = [(v.x, v.y) for v in w.discretize(Deflection=0.01)] 
-                if len(pts) > 2:
-                     from shapely.geometry import Polygon as ShapelyPolygon
-                     if pts[0] != pts[-1]: pts.append(pts[0])
-                     poly = ShapelyPolygon(pts)
-                     _require_area(poly, obj, up_direction)
-                     return poly
-            except EdgeOnProfileError:
-                raise
-            except Exception as e:
-                FreeCAD.Console.PrintWarning(f"Could not convert sketch '{obj.Label}' to polygon: {e}\n")
-        
-        raise ValueError(f"Sketch '{obj.Label}' contains no usable wires.")
+        poly = _sketch_wires_to_polygon(obj, shape.Wires)
+        _require_area(poly, obj, up_vector)
+        return poly
 
     # Special case for Draft/2D objects - use wire discretization directly
     # Draft Wire, Draft Rectangle, etc. are Part::Part2DObject derivatives.
@@ -114,21 +121,21 @@ def get_2d_profile_from_obj(obj, up_direction="Z+", tessellation_quality=0.1, si
                                 h_pts.append(h_pts[0])
                             holes.append(h_pts)
                     poly = ShapelyPolygon(outer_pts, holes)
-                    _require_area(poly, obj, up_direction)
+                    _require_area(poly, obj, up_vector)
                     if simplification > 0:
                         poly = poly.simplify(simplification, preserve_topology=True)
                     if verbose:
-                        FreeCAD.Console.PrintMessage(f"  -> Used wire discretization for 2D object '{obj.Label}'\n")
+                        nw_logger.info(f"  -> Used wire discretization for 2D object '{obj.Label}'")
                     return poly
             except EdgeOnProfileError:
                 raise
             except Exception as e:
-                FreeCAD.Console.PrintWarning(f"Could not convert 2D object '{obj.Label}' via wire discretization: {e}. Falling back to mesh.\n")
+                nw_logger.warn(f"Could not convert 2D object '{obj.Label}' via wire discretization: {e}. Falling back to mesh.")
 
     # Convert shape to mesh and project all mesh vertices onto XY plane
     try:
         if verbose:
-            FreeCAD.Console.PrintMessage(f"  -> Meshing shape for '{obj.Label}'\n")
+            nw_logger.info(f"  -> Meshing shape for '{obj.Label}'")
         
         from shapely.geometry import MultiPoint, LineString, Polygon as ShapelyPolygon, MultiPolygon, box
         
@@ -179,7 +186,7 @@ def get_2d_profile_from_obj(obj, up_direction="Z+", tessellation_quality=0.1, si
                     # buffer(0) on the whole set can sometimes handle overlaps better than unary_union alone?
                     # But unary_union is designed for this.
                     if verbose:
-                        FreeCAD.Console.PrintMessage(f"  -> Merging {len(polygons)} triangles for '{obj.Label}'\n")
+                        nw_logger.info(f"  -> Merging {len(polygons)} triangles for '{obj.Label}'")
                     merged = unary_union(polygons)
                     
                     # Sometimes simple unions result in messy collections. Clean up.
@@ -219,17 +226,17 @@ def get_2d_profile_from_obj(obj, up_direction="Z+", tessellation_quality=0.1, si
                                     merged = merged.simplify(simplification, preserve_topology=True)
                                     post_simplify = len(merged.exterior.coords)
                                     if verbose:
-                                        FreeCAD.Console.PrintMessage(f"  -> Early simplify: {pre_simplify} -> {post_simplify} vertices\n")
+                                        nw_logger.info(f"  -> Early simplify: {pre_simplify} -> {post_simplify} vertices")
                                 
                                 # RETURN SHAPELY POLYGON DIRECTLY
                                 # This preserves high-resolution detail without FreeCAD wire conversion limits
                                 return merged
                 except Exception as union_e:
-                    FreeCAD.Console.PrintWarning(f"  -> Union failed for '{obj.Label}': {union_e}. Falling back to convex hull.\n")
+                    nw_logger.warn(f"  -> Union failed for '{obj.Label}': {union_e}. Falling back to convex hull.")
 
         # Fallback if no facets (e.g. only vertices?) or union failed: use Convex Hull of vertices
         if verbose:
-            FreeCAD.Console.PrintMessage(f"  -> Fallback to convex hull for '{obj.Label}'\n")
+            nw_logger.info(f"  -> Fallback to convex hull for '{obj.Label}'")
         points_2d = [(v[0], v[1]) for v in vertices]
         multi_point = MultiPoint(points_2d)
         hull = multi_point.convex_hull
@@ -243,16 +250,23 @@ def get_2d_profile_from_obj(obj, up_direction="Z+", tessellation_quality=0.1, si
         # Absolute Fallback: use BoundBox
         bb = shape.BoundBox
         if bb.XMax > bb.XMin and bb.YMax > bb.YMin:
-            FreeCAD.Console.PrintWarning(f"  -> Using bounding box for '{obj.Label}'\n")
+            nw_logger.warn(f"  -> Using bounding box for '{obj.Label}'")
             return box(bb.XMin, bb.YMin, bb.XMax, bb.YMax)
         
     except Exception as e:
-        FreeCAD.Console.PrintError(f"  -> Projection failed: {e}\n")
+        nw_logger.error(f"  -> Projection failed: {e}")
     
     # If nothing worked
     raise ValueError(f"Unsupported object '{obj.Label}' or no valid 2D geometry found.")
 
-def create_single_nesting_part(shape_to_populate, shape_obj, spacing, deflection=0.05, simplification=1.0, up_direction="Z+", verbose=False):
+# The version of the outline create_single_nesting_part builds. Bump it whenever that
+# function gives a different outline for the same inputs. Layouts saved earlier then
+# rebuild their outlines on re-nest (shape_preparer, ROS-003) and ignore their stored
+# NFPs (nfp_store, ROS-004).
+OUTLINE_VERSION = 1
+
+
+def create_single_nesting_part(shape_to_populate, shape_obj, spacing, deflection=0.05, simplification=1.0, up_vector=None, verbose=False):
     """
     Processes a FreeCAD object to generate a shapely-based boundary and populates
     the geometric properties of the provided Shape object. The created boundary is
@@ -264,26 +278,25 @@ def create_single_nesting_part(shape_to_populate, shape_obj, spacing, deflection
     :param spacing: The spacing/buffer to add around the shape.
     :param deflection: Max deviation for curve creation (mm).
     :param simplification: Tolerance for smoothing (mm).
-    :param up_direction: Which direction is "up" for 2D projection ("Z+", "Z-", "Y+", "Y-", "X+", "X-").
+    :param up_vector: A FreeCAD.Vector giving the part's local "up" direction, or None.
     """
-    from ..nesting_logic import SHAPELY_AVAILABLE
+    from .nesting_logic import SHAPELY_AVAILABLE
     if not SHAPELY_AVAILABLE:
         raise ImportError("The shapely library is required for boundary creation but is not installed.")
     
     if verbose:
-        FreeCAD.Console.PrintMessage(f"Processing shape '{shape_obj.Label}'...\n")
+        nw_logger.info(f"Processing shape '{shape_obj.Label}'...")
     
     from shapely.geometry import Polygon, MultiPolygon
     from shapely.affinity import translate
     from shapely.validation import make_valid
 
-    profile_2d = get_2d_profile_from_obj(shape_obj, up_direction, deflection, simplification, verbose=verbose)
+    profile_2d = get_2d_profile_from_obj(shape_obj, up_vector, deflection, simplification, verbose=verbose)
     
-    # Compute the world-space BB center from the NON-ROTATED shape
-    # The rotation is handled by the placement in shape_preparer
-    temp_shape = shape_obj.Shape.copy()
-    if shape_obj.Placement and not shape_obj.Placement.isIdentity():
-        temp_shape.transformShape(shape_obj.Placement.Matrix)
+    # World-space BB centre of the NON-ROTATED shape (including parents'
+    # placement; GLB-001). The up-vector rotation is handled by the
+    # placement in shape_preparer.
+    temp_shape = world_shape(shape_obj)
     
     # Get BB center BEFORE rotation - this is the offset for centering
     bb = temp_shape.BoundBox
@@ -321,7 +334,7 @@ def create_single_nesting_part(shape_to_populate, shape_obj, spacing, deflection
     final_polygon_unbuffered = final_polygon_unbuffered.simplify(simplification, preserve_topology=True)
     
     if verbose:
-        FreeCAD.Console.PrintMessage(f"  -> Generated boundary: {original_points} -> {final_points} vertices (Simp: {simplification})\n")
+        nw_logger.info(f"  -> Generated boundary: {original_points} -> {final_points} vertices (Simp: {simplification})")
 
     if buffered_polygon.is_empty:
          raise ValueError("Buffering operation did not produce a valid polygon.")
@@ -342,7 +355,7 @@ def create_single_nesting_part(shape_to_populate, shape_obj, spacing, deflection
     
     # offset_from_origin is the vector in the 2D PROFILE PLANE.
     # It needs to be rotated back to world space.
-    rotation = get_up_direction_rotation(up_direction)
+    rotation = get_up_vector_rotation(up_vector)
     inv_rotation = rotation.inverted()
 
     offset_3d = FreeCAD.Vector(offset_from_origin.x, offset_from_origin.y, 0)
@@ -357,15 +370,15 @@ def create_single_nesting_part(shape_to_populate, shape_obj, spacing, deflection
     shape_to_populate.source_centroid = source_centroid + rotated_offset
     
     if verbose:
-        FreeCAD.Console.PrintMessage(f"  -> source_centroid: ({shape_to_populate.source_centroid.x:.2f}, {shape_to_populate.source_centroid.y:.2f}, {shape_to_populate.source_centroid.z:.2f})\n")
+        nw_logger.info(f"  -> source_centroid: ({shape_to_populate.source_centroid.x:.2f}, {shape_to_populate.source_centroid.y:.2f}, {shape_to_populate.source_centroid.z:.2f})")
     if verbose and (abs(offset_from_origin.x) > 0.01 or abs(offset_from_origin.y) > 0.01):
-        FreeCAD.Console.PrintMessage(f"  -> Buffering centroid offset: ({offset_from_origin.x:.3f}, {offset_from_origin.y:.3f})\n")
+        nw_logger.info(f"  -> Buffering centroid offset: ({offset_from_origin.x:.3f}, {offset_from_origin.y:.3f})")
 
 
 RING_DEDUP_TOLERANCE = 1e-6  # mm; points closer than this are one vertex
 
 
-def _discretize_ring(wire, deflection):
+def discretize_ring(wire, deflection):
     """Discretizes one closed wire into ring coordinates with no repeated points.
 
     A discretized closed wire usually ends a float-hair away from where it
@@ -399,10 +412,10 @@ def discretize_wires_to_polygon(wires, deflection):
     from shapely.validation import make_valid
     if not wires:
         return None
-    outer = _discretize_ring(wires[0], deflection)
+    outer = discretize_ring(wires[0], deflection)
     if not outer:
         return None
-    holes = [h for h in (_discretize_ring(w, deflection) for w in wires[1:]) if h]
+    holes = [h for h in (discretize_ring(w, deflection) for w in wires[1:]) if h]
     poly = Polygon(outer, holes)
     if not poly.is_valid:
         poly = make_valid(poly)

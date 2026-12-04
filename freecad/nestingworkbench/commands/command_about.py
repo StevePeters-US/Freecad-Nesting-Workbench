@@ -11,8 +11,8 @@ import FreeCAD
 import FreeCADGui
 from PySide import QtCore, QtWidgets
 
-from freecad.nestingworkbench import ADDON_DIR
-from freecad.nestingworkbench.ui_helpers import QT_TRANSLATE_NOOP
+from freecad.nestingworkbench import ADDON_DIR, nw_logger
+from freecad.nestingworkbench.ui_helpers import QT_TRANSLATE_NOOP, rich_tooltip
 
 PATREON_URL = "https://www.patreon.com/cw/AttackPotato"
 
@@ -30,7 +30,7 @@ def _get_version_string():
         if version_el is not None and version_el.text:
             return version_el.text.strip()
     except (OSError, ET.ParseError) as e:
-        FreeCAD.Console.PrintLog(f"[About] Could not read package.xml version: {e}\n")
+        nw_logger.log(f"[About] Could not read package.xml version: {e}")
     return "unknown"
 
 
@@ -38,10 +38,14 @@ class AboutCommand:
     """Shows version information and a Patreon link for the workbench."""
 
     def GetResources(self):
+        tr = QtWidgets.QApplication.translate
         return {
             'Pixmap': 'Nesting_Workbench.svg',
-            'MenuText': QT_TRANSLATE_NOOP('AboutCommand', 'About Nesting Workbench'),
-            'ToolTip': QT_TRANSLATE_NOOP('AboutCommand', 'Shows the workbench version and a link to support development.')
+            'MenuText': tr('AboutCommand', 'About Nesting Workbench'),
+            'ToolTip': rich_tooltip(
+                'AboutCommand',
+                QT_TRANSLATE_NOOP('AboutCommand', 'Shows the installed workbench version and a link to support development.'),
+            ),
         }
 
     def Activated(self):

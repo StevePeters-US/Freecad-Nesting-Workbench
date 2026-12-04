@@ -3,21 +3,37 @@
 import math
 import time
 import numpy as np
-try:
-    import FreeCAD
-except ImportError:
-    FreeCAD = None
 from threading import Lock
 import shapely
 from shapely.geometry import Polygon
 from shapely.affinity import translate, rotate
 from . import minkowski_utils
 from ....datatypes.shape import Shape
+from .... import nw_logger
 
 ANGLE_WRAP_EPS_DEG = 1e-5  # treat 359.99999→360 as 0 after the modulo
 
+# Arc-length spacing (mm) between candidate positions sampled along an NFP
+# boundary. The single source of the default: the UI, Nester, the GA worker
+# snapshot and the precompute all read it from here.
+DEFAULT_CANDIDATE_SPACING = 5.0
+
 _hole_fit_warned = set()
 _hole_fit_warned_lock = Lock()
+
+def _centred(polygon):
+    """*polygon* translated so its centroid is the origin, cached by identity: every instance
+    of a part type shares its master's polygon object, so each type is centred once per run
+    instead of once per NFP, and the same centred object keeps minkowski_utils' outline cache
+    warm (ARS round 4). The entry holds the polygon, so its id can't be reused while cached;
+    Shape.clear_caches() empties it."""
+    entry = Shape.centred_cache.get(id(polygon))
+    if entry is not None and entry[0] is polygon:
+        return entry[1]
+    c = polygon.centroid
+    centred = translate(polygon, -c.x, -c.y)
+    Shape.centred_cache[id(polygon)] = (polygon, centred)
+    return centred
 
 def _warn_hole_fit_failed(cache_key, error, log):
     """Warns once per part pair (not once per angle) that a hole fit failed."""
@@ -30,19 +46,18 @@ def _warn_hole_fit_failed(cache_key, error, log):
         f"({error}). '{pair[1]}' will not be nested inside those holes; "
         f"outside placements are unaffected.", level="warning")
 
-def compute_and_cache_nfp(shape_A, angle_A, part_to_place, angle_B, cache_key, log=None, step_size=5.0):
+def compute_and_cache_nfp(shape_A, angle_A, part_to_place, angle_B, cache_key, log=None, candidate_spacing=DEFAULT_CANDIDATE_SPACING):
     """Computes the NFP for one (A, B, relative-angle) pair and stores it in
     Shape.nfp_cache under cache_key. Pure Shapely — safe on any thread.
     Returns the cache entry."""
     if log is None:
         def log_fallback(msg, level=None):
-            if FreeCAD and hasattr(FreeCAD, 'Console'):
-                if level == "warning":
-                    FreeCAD.Console.PrintWarning(f"MINKOWSKI_ENGINE: {msg}\n")
-                elif level == "error":
-                    FreeCAD.Console.PrintError(f"MINKOWSKI_ENGINE: {msg}\n")
-                else:
-                    FreeCAD.Console.PrintMessage(f"MINKOWSKI_ENGINE: {msg}\n")
+            if level == "warning":
+                nw_logger.warn(f"MINKOWSKI_ENGINE: {msg}")
+            elif level == "error":
+                nw_logger.error(f"MINKOWSKI_ENGINE: {msg}")
+            else:
+                nw_logger.info(f"MINKOWSKI_ENGINE: {msg}")
         log = log_fallback
 
     with Shape.nfp_cache_lock:
@@ -61,10 +76,8 @@ def compute_and_cache_nfp(shape_A, angle_A, part_to_place, angle_B, cache_key, l
             level="error")
         return {}
     try:
-        mA, mB = shape_A.original_polygon, part_to_place.original_polygon
-        cA, cB = mA.centroid, mB.centroid
-        poly_A_centered = translate(mA, -cA.x, -cA.y)
-        poly_B_centered = translate(mB, -cB.x, -cB.y)
+        poly_A_centered = _centred(shape_A.original_polygon)
+        poly_B_centered = _centred(part_to_place.original_polygon)
         nfp_exterior = minkowski_utils.minkowski_sum(poly_A_centered, angle_A, False, poly_B_centered, angle_B, True, log)
         nfp_interiors = []
         if poly_A_centered.interiors:
@@ -91,7 +104,7 @@ def compute_and_cache_nfp(shape_A, angle_A, part_to_place, angle_B, cache_key, l
         master_nfp = Polygon(nfp_exterior.exterior, nfp_interiors) if nfp_exterior and nfp_exterior.area > 0 else None
         if master_nfp:
             rings = [master_nfp.exterior] + list(master_nfp.interiors)
-            pts_parts = [MinkowskiEngine._discretize_ring_np(r, step_size) for r in rings]
+            pts_parts = [MinkowskiEngine._discretize_ring_np(r, candidate_spacing) for r in rings]
             local_pts = np.concatenate(pts_parts, axis=0) if pts_parts else np.empty((0, 2), dtype=np.float64)
             nfp_data = {"polygon": master_nfp, "local_points": local_pts}
         else:
@@ -103,24 +116,46 @@ def compute_and_cache_nfp(shape_A, angle_A, part_to_place, angle_B, cache_key, l
         Shape.nfp_cache[cache_key] = nfp_data
     return nfp_data
 
+def clone_sheet_state(sheet):
+    """Return a lightweight clone of *sheet* and its incremental candidate cache
+    so child branches in tree search reuse all candidate filtering up to
+    len(sheet.parts) without mutating the parent sheet."""
+    from ....datatypes.sheet import Sheet
+    new_sheet = Sheet(sheet.id, sheet.width, sheet.height, spacing=sheet.spacing)
+    new_sheet.used_area = sheet.used_area
+    new_sheet.spec_index = sheet.spec_index
+    new_sheet.origin_x = sheet.origin_x
+    new_sheet.stock = sheet.stock
+    new_sheet.parent_group_name = sheet.parent_group_name
+    new_sheet.parts = list(sheet.parts)
+    src_cache = sheet.__dict__.get('_cand_cache')
+    if src_cache:
+        new_sheet.__dict__['_cand_cache'] = {
+            k: {
+                'n': entry['n'],
+                'pts': entry['pts'].copy() if entry['pts'] is not None else None,
+                # Prepared NFP polygons are never mutated in place; shallow list copy is safe.
+                'polys': list(entry['polys']),
+                'seen': set(entry['seen']),
+            }
+            for k, entry in src_cache.items()
+        }
+    return new_sheet
+
 class MinkowskiEngine:
     """
     Handles geometric operations for Minkowski nesting, such as NFP generation,
     candidate point finding, and placement validation.
     """
-    def __init__(self, bin_width, bin_height, step_size, discretize_edges=True, log_callback=None, verbose=False, search_direction=(0, -1), rng=None):
-        self.bin_width = bin_width
-        self.bin_height = bin_height
-        self.step_size = step_size
+    def __init__(self, candidate_spacing, discretize_edges=True, log_callback=None, verbose=False, search_direction=(0, -1)):
+        self.candidate_spacing = candidate_spacing
         self.discretize_edges = discretize_edges
         self.log_callback = log_callback
         self.verbose = verbose
         
         self.search_direction = search_direction
-        self.rng = rng
         self._log_lock = Lock()
 
-        self.bin_polygon = Polygon([(0, 0), (self.bin_width, 0), (self.bin_width, self.bin_height), (0, self.bin_height)])
         self._perf_stats = {'cache_hits': 0, 'cache_misses': 0, 'nfp_compute_ms': 0.0, 'rotations_skipped': 0}
         self._perf_lock = Lock()
         self._cand_cache_lock = Lock()
@@ -129,14 +164,15 @@ class MinkowskiEngine:
         if self.log_callback:
             with self._log_lock:
                 self.log_callback("MINKOWSKI_ENGINE: " + message)
-        elif FreeCAD and hasattr(FreeCAD, 'Console'):
-             FreeCAD.Console.PrintMessage(f"MINKOWSKI_ENGINE: {message}\n")
+        else:
+            nw_logger.info(f"MINKOWSKI_ENGINE: {message}")
 
     @staticmethod
-    def _nfp_cache_key(placed_shape, placed_angle, part_to_place, part_label, angle):
+    def _nfp_cache_key(placed_shape, placed_angle, part_to_place, part_label, angle, candidate_spacing):
         """Build the Shape.nfp_cache key for (placed_shape, part_to_place) at their relative angle.
 
-        Key layout must stay in sync with enumerate_nfp_jobs / _calculate_and_cache_nfp.
+        Key layout must stay in sync with enumerate_nfp_jobs / _calculate_and_cache_nfp:
+        (placed_label, part_label, relative_angle, spacing, deflection, simplification, candidate_spacing).
         """
         placed_label = getattr(placed_shape, 'type_label', None) or placed_shape.source_freecad_object.Label
         relative_angle = (angle - placed_angle) % 360.0
@@ -146,6 +182,7 @@ class MinkowskiEngine:
         return (
             placed_label, part_label, relative_angle,
             part_to_place.spacing, part_to_place.deflection, part_to_place.simplification,
+            float(candidate_spacing),
         ), relative_angle
 
     @staticmethod
@@ -217,12 +254,12 @@ class MinkowskiEngine:
         # 1:1 to threads within an attempt, and attempts are sequential.
 
         tol = 1e-7
-        grid = max(1.0, self.step_size)
+        grid = max(1.0, self.candidate_spacing)
         rminx, rminy, rmaxx, rmaxy = part_extents
 
         def _bounds_ok(pts):
-            return ((pts[:, 0] + rminx >= -tol) & (pts[:, 0] + rmaxx <= self.bin_width + tol) &
-                    (pts[:, 1] + rminy >= -tol) & (pts[:, 1] + rmaxy <= self.bin_height + tol))
+            return ((pts[:, 0] + rminx >= -tol) & (pts[:, 0] + rmaxx <= sheet.width + tol) &
+                    (pts[:, 1] + rminy >= -tol) & (pts[:, 1] + rmaxy <= sheet.height + tol))
 
         def _drop_inside(polys, pts, keep):
             """Clear keep-mask bits for points strictly inside any poly."""
@@ -259,7 +296,7 @@ class MinkowskiEngine:
 
         for p in sheet.parts[n_prev:m]:
             placed_angle = p.angle
-            nfp_cache_key, relative_angle = self._nfp_cache_key(p.shape, placed_angle, part_to_place, part_label, angle)
+            nfp_cache_key, relative_angle = self._nfp_cache_key(p.shape, placed_angle, part_to_place, part_label, angle, self.candidate_spacing)
             nfp_data = Shape.nfp_cache.get(nfp_cache_key)
             if not nfp_data:
                 n_misses += 1
@@ -304,7 +341,7 @@ class MinkowskiEngine:
                 new_pt_arrays.append(pts)
             else:
                 for ring in [tpoly.exterior] + list(tpoly.interiors):
-                    ring_pts = self._discretize_ring_np(ring, self.step_size)
+                    ring_pts = self._discretize_ring_np(ring, self.candidate_spacing)
                     if len(ring_pts):
                         new_pt_arrays.append(ring_pts)
 
@@ -354,15 +391,22 @@ class MinkowskiEngine:
                      f"total={dt:.1f}ms candidates={len(pts)}")
         return pts
 
+    def candidate_nfps(self, part_to_place, angle, sheet):
+        """The translated, prepared NFPs of *sheet*'s placed parts against *part_to_place* at
+        *angle*: one polygon per placed part, never unioned. Read-only; valid after
+        get_incremental_candidates for the same (part, angle, sheet). Empty when it hasn't run."""
+        cache = sheet.__dict__.get('_cand_cache', {})
+        entry = cache.get(self.candidate_cache_key(part_to_place, angle))
+        return list(entry['polys']) if entry else []
+
     @staticmethod
-    def score_gravity(pts_np, valid, direction, rng=None):
+    def score_gravity(pts_np, valid, direction):
         """Score candidates by gravity direction. Lower metric = better (furthest along direction).
 
         pts_np: (N, 2) float array of candidate positions
         valid:  (N,) bool mask — invalid positions get metric=inf
         direction: (gx, gy) unit vector pointing toward preferred side
-        rng: optional random.Random — when given, ties for the best score are
-             broken randomly instead of always taking the first index
+        Ties take the first candidate in order (NLA ruling 19).
         Returns: (best_idx, metric) or (None, inf) when no valid candidates exist.
         """
         gx, gy = direction
@@ -370,15 +414,10 @@ class MinkowskiEngine:
         metric = float(scores.min())
         if not np.isfinite(metric):
             return None, float('inf')
-        tied = np.flatnonzero(scores == metric)
-        if rng is not None and len(tied) > 1:
-            best_idx = int(tied[rng.randrange(len(tied))])
-        else:
-            best_idx = int(tied[0])
-        return best_idx, metric
+        return int(np.argmin(scores)), metric
 
     def _calculate_and_cache_nfp(self, shape_A, angle_A, part_to_place, angle_B, cache_key):
-        return compute_and_cache_nfp(shape_A, angle_A, part_to_place, angle_B, cache_key, self.log, self.step_size)
+        return compute_and_cache_nfp(shape_A, angle_A, part_to_place, angle_B, cache_key, self.log, self.candidate_spacing)
 
     def get_perf_stats(self):
         with self._perf_lock:
@@ -389,24 +428,42 @@ class MinkowskiEngine:
             self._perf_stats = {'cache_hits': 0, 'cache_misses': 0, 'nfp_compute_ms': 0.0, 'rotations_skipped': 0}
 
     @staticmethod
-    def _discretize_ring_np(ring, step_size):
+    def _ring_vertices(coords, tol=1e-6):
+        """The ring's vertices in ring order, without the closing duplicate. A vertex within `tol`
+        of the last one kept is dropped (ARS-027)."""
+        pts = coords
+        if len(pts) > 1 and (np.hypot(*np.diff(pts, axis=0).T) < tol).any():
+            kept = [pts[0]]
+            for p in pts[1:]:
+                if np.hypot(p[0] - kept[-1][0], p[1] - kept[-1][1]) >= tol:
+                    kept.append(p)
+            pts = np.array(kept)
+        if len(pts) > 1 and np.hypot(*(pts[-1] - pts[0])) < tol:
+            pts = pts[:-1]
+        return pts
+
+    @staticmethod
+    def _discretize_ring_np(ring, candidate_spacing):
         """Vectorized ring discretisation. Returns (N, 2) float64 array.
 
-        Replaces the Shapely interpolate() loop — samples at equal arc-length
-        intervals using numpy cumulative distance + np.interp.
+        The ring's vertices come first, in ring order, so that the dedup grid in
+        get_incremental_candidates keeps them: vertices give exact corner contacts at any
+        spacing (ARS-B03). Then equal arc-length samples, from distance > 0 (vertex 0 is
+        already in the output), via numpy cumulative distance + np.interp. A ring shorter
+        than `candidate_spacing` gives its vertices alone.
+        `candidate_spacing` is the target arc length between samples, in mm.
         """
-        coords = np.array(ring.coords, dtype=np.float64)
-        diffs = np.diff(coords, axis=0)
+        verts = MinkowskiEngine._ring_vertices(np.array(ring.coords, dtype=np.float64))
+        closed = np.vstack([verts, verts[:1]])
+        diffs = np.diff(closed, axis=0)
         seg_lens = np.hypot(diffs[:, 0], diffs[:, 1])
-        cum_dist = np.empty(len(seg_lens) + 1, dtype=np.float64)
-        cum_dist[0] = 0.0
-        np.cumsum(seg_lens, out=cum_dist[1:])
+        cum_dist = np.concatenate(([0.0], np.cumsum(seg_lens)))
         total = cum_dist[-1]
-        if total < step_size:
-            return coords[:1]
-        n = max(2, int(total / step_size))
-        sample_dists = np.linspace(0.0, total, n, endpoint=False)
-        xs = np.interp(sample_dists, cum_dist, coords[:, 0])
-        ys = np.interp(sample_dists, cum_dist, coords[:, 1])
-        return np.column_stack([xs, ys])
+        if total < candidate_spacing:
+            return verts
+        n = max(2, int(total / candidate_spacing))
+        sample_dists = np.linspace(0.0, total, n, endpoint=False)[1:]
+        xs = np.interp(sample_dists, cum_dist, closed[:, 0])
+        ys = np.interp(sample_dists, cum_dist, closed[:, 1])
+        return np.vstack([verts, np.column_stack([xs, ys])])
 

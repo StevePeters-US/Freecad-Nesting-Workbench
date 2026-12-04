@@ -3,15 +3,18 @@
 import FreeCAD
 import Part
 import copy
+import hashlib
 import Draft
+import shapely
 import traceback
-from .algorithms import shape_processor
+from freecad.nestingworkbench import nw_logger
+from . import shape_processor
 from ...datatypes.shape_object import create_shape_object
 from ...datatypes.shape import Shape
-from ...freecad_helpers import get_up_direction_rotation, create_part_feature
+from ...freecad_helpers import get_up_vector_rotation, create_part_feature, world_shape
 from ...constants import (
-    PROP_BOOL, PROP_INTEGER, PROP_STRING,
-    PROP_QUANTITY, PROP_UP_DIRECTION, PROP_FILL_SHEET,
+    PROP_BOOL, PROP_INTEGER, PROP_STRING, PROP_VECTOR,
+    PROP_QUANTITY, PROP_UP_VECTOR, PROP_FILL_SHEET,
     PROP_PART_ROTATION_OVERRIDE, PROP_PART_ROTATION_STEPS,
 )
 
@@ -25,7 +28,8 @@ def write_master_metadata(container, part_params):
     (re-nest of an existing layout). NestingJob.commit() deletes the old
     MasterShapes group and promotes the reload path's containers in its
     place (nesting_job.py:47-61), so a property written on only one path
-    is silently lost the first time a layout is re-nested.
+    is silently lost the first time a layout is re-nested. The outline stamp
+    (write_outline_stamp) follows the same both-paths rule.
 
     part_params is one value from the `quantities` dict built by
     NestingController._collect_job_parameters. The legacy tuple form is
@@ -37,8 +41,8 @@ def write_master_metadata(container, part_params):
     specs = (
         (PROP_INTEGER, PROP_QUANTITY, "Number of instances",
          int(part_params.get('quantity', 1))),
-        (PROP_STRING, PROP_UP_DIRECTION, "Up direction for 2D projection",
-         str(part_params.get('up_direction', 'Z+'))),
+        (PROP_VECTOR, PROP_UP_VECTOR, "Up vector for 2D projection",
+         FreeCAD.Vector(part_params.get('up_vector', FreeCAD.Vector(0, 0, 1)))),
         (PROP_BOOL, PROP_FILL_SHEET, "Use to fill remaining space",
          bool(part_params.get('fill_sheet', False))),
         (PROP_BOOL, PROP_PART_ROTATION_OVERRIDE,
@@ -54,6 +58,57 @@ def write_master_metadata(container, part_params):
         setattr(container, name, value)
 
 
+OUTLINE_STAMP_PROPS = ("OutlineVersion", "OutlineSpacing", "OutlineDeflection", "OutlineSimplification")
+
+
+def write_outline_stamp(container, spacing, deflection, simplification):
+    """Records what built a master's outline: the outline code version and the
+    Spacing, Curve Angle (deflection) and Simplification in mm, exactly as they were
+    passed to create_single_nesting_part. The properties are read-only in the editor.
+    """
+    specs = (
+        ("App::PropertyInteger", "OutlineVersion",
+         "Outline code version that built this outline", int(shape_processor.OUTLINE_VERSION)),
+        ("App::PropertyFloat", "OutlineSpacing",
+         "Spacing the outline was built at (mm)", float(spacing)),
+        ("App::PropertyFloat", "OutlineDeflection",
+         "Curve deflection the outline was built at (mm)", float(deflection)),
+        ("App::PropertyFloat", "OutlineSimplification",
+         "Simplification the outline was built at (mm)", float(simplification)),
+    )
+    for type_str, name, doc, value in specs:
+        if not hasattr(container, name):
+            container.addProperty(type_str, name, "Nesting", doc)
+        container.setEditorMode(name, 1)
+        setattr(container, name, value)
+
+
+def outline_stamp_mismatch(container, spacing, deflection, simplification):
+    """Why a saved outline cannot be reused, or None when it can.
+
+    Returns "no stamp" when a stamp property is missing (or container is None),
+    "outline version N" when the stored version N is not OUTLINE_VERSION, and
+    "settings changed" when a stored setting differs by more than 1e-9 mm.
+    """
+    if container is None or not all(hasattr(container, n) for n in OUTLINE_STAMP_PROPS):
+        return "no stamp"
+    stored = int(container.OutlineVersion)
+    if stored != shape_processor.OUTLINE_VERSION:
+        return f"outline version {stored}"
+    current = (("OutlineSpacing", spacing), ("OutlineDeflection", deflection),
+               ("OutlineSimplification", simplification))
+    for name, value in current:
+        if abs(float(getattr(container, name)) - float(value)) > 1e-9:
+            return "settings changed"
+    return None
+
+
+def outline_is_current(container, spacing, deflection, simplification):
+    """True when the container's stamp shows its outline was built by the current
+    OUTLINE_VERSION at exactly these settings. See outline_stamp_mismatch."""
+    return outline_stamp_mismatch(container, spacing, deflection, simplification) is None
+
+
 class ShapePreparer:
     """
     Handles the preparation of shapes for nesting.
@@ -64,6 +119,8 @@ class ShapePreparer:
     def __init__(self, doc, processed_shape_cache):
         self.doc = doc
         self.processed_shape_cache = processed_shape_cache
+        # (master label, reason) for each saved outline rebuilt by the current prepare_parts call.
+        self._rebuilt_outlines = []
 
     def prepare_parts(self, ui_global_settings, quantities, master_shapes_map, layout_obj, parts_group):
         """
@@ -71,7 +128,7 @@ class ShapePreparer:
         
         Args:
             ui_global_settings (dict): { 'spacing': float, 'deflection': float, 'simplification': float, 'rotation_steps': int, 'add_labels': bool, 'font_path': str, 'verbose': bool }
-            quantities (dict): { label: {'quantity': int, 'rotation_steps': int, 'up_direction': str, 'fill_sheet': bool} }
+            quantities (dict): { label: {'quantity': int, 'rotation_steps': int, 'up_vector': FreeCAD.Vector, 'fill_sheet': bool} }
             master_shapes_map (dict): { label: FreeCADObject }
             layout_obj (App::DocumentObjectGroup): The layout group.
             parts_group (App::DocumentObjectGroup): The PartsToPlace group to add temp instances to.
@@ -83,6 +140,7 @@ class ShapePreparer:
         deflection = ui_global_settings.get('deflection', 0.05)
         simplification = ui_global_settings.get('simplification', 0.1)
         verbose = ui_global_settings.get('verbose', False)
+        self._rebuilt_outlines = []
         
         master_shapes_group = self._get_or_create_master_group(layout_obj)
 
@@ -92,16 +150,8 @@ class ShapePreparer:
 
         for label, master_obj in master_shapes_map.items():
             try:
-                # Get up_direction for cache key
-                part_params = quantities.get(label, {'up_direction': 'Z+'})
-                if isinstance(part_params, tuple):
-                    up_direction = 'Z+'
-                else:
-                    up_direction = part_params.get('up_direction', 'Z+')
-                
-                # Cache Key: (Object Name, Spacing, Deflection, Simplification, UpDirection)
-                # Updated cache key to respect new parameters
-                cache_key = (master_obj.Name, spacing, deflection, simplification, up_direction)
+                cache_key = self._processed_cache_key(
+                    label, master_obj, quantities, spacing, deflection, simplification)
                 is_reloading = master_obj.Label.startswith("master_shape_")
                 
                 temp_shape_wrapper = None
@@ -129,7 +179,7 @@ class ShapePreparer:
                         masters_to_place.append((master_shape_obj.InList[0], temp_shape_wrapper))
 
             except Exception as e:
-                FreeCAD.Console.PrintError(f"Could not create boundary for '{master_obj.Label}', it will be skipped. Error: {e}\n{traceback.format_exc()}\n")
+                nw_logger.exception(f"Could not create boundary for '{master_obj.Label}', it will be skipped. Error: {e}")
                 continue
         
         self._arrange_masters(masters_to_place, spacing)
@@ -142,8 +192,37 @@ class ShapePreparer:
             ui_global_settings,
             parts_group
         )
-        
+
+        if self._rebuilt_outlines:
+            reasons = {}
+            for _, reason in self._rebuilt_outlines:
+                reasons[reason] = reasons.get(reason, 0) + 1
+            summary = ", ".join(f"{reason}: {count}" for reason, count in reasons.items())
+            names = ", ".join(name for name, _ in self._rebuilt_outlines)
+            nw_logger.info(
+                f"Rebuilt {len(self._rebuilt_outlines)} saved part outlines at the current "
+                f"Spacing / Curve Angle / Simplification ({summary}): {names}")
+
         return parts_to_nest
+
+    @staticmethod
+    def _processed_cache_key(label, master_obj, quantities, spacing, deflection, simplification):
+        """Key for processed_shape_cache: these settings produced this wrapper.
+
+        `label` is `master_shape_<name>` on the reload path, but `quantities`
+        is keyed by the table's display label `<name>`, so strip the prefix
+        before the lookup (as _create_temp_from_reloading and
+        _create_nesting_instances already do). Without it, every reloaded
+        part is keyed at the default up vector.
+        """
+        part_params = quantities.get(label.removeprefix("master_shape_"), {})
+        if isinstance(part_params, tuple):
+            up_vector = FreeCAD.Vector(0, 0, 1)
+        else:
+            up_vector = part_params.get('up_vector', FreeCAD.Vector(0, 0, 1))
+        # Vector isn't hashable; (x, y, z) is.
+        return (master_obj.Name, spacing, deflection, simplification,
+                (up_vector.x, up_vector.y, up_vector.z))
 
     def _get_or_create_master_group(self, layout_obj):
         master_shapes_group = None
@@ -176,6 +255,11 @@ class ShapePreparer:
                     original_container = parent
                     break
         
+        # A saved outline is reused only when its stamp shows the current outline version
+        # and settings (ROS-003). Otherwise it is rebuilt from the saved master solid.
+        mismatch = outline_stamp_mismatch(original_container, spacing, deflection, simplification)
+        stale = mismatch is not None
+
         temp_container = self.doc.addObject("App::Part", f"temp_master_{original_label}")
         master_shapes_group.addObject(temp_container)
         
@@ -227,11 +311,15 @@ class ShapePreparer:
         write_master_metadata(temp_container, part_params)
 
         temp_shape_wrapper = None
-        if hasattr(temp_master_obj, "BoundaryObject") and temp_master_obj.BoundaryObject:
+        if not stale and hasattr(temp_master_obj, "BoundaryObject") and temp_master_obj.BoundaryObject:
             try:
                 bound_shape = temp_master_obj.BoundaryObject.Shape
                 wires = bound_shape.Wires
-                wires.sort(key=lambda w: w.Length, reverse=True)
+                # Enclosed extent, not perimeter: a hole is inside the exterior ring, so its
+                # bbox is too, but a convoluted hole can be longer than a smooth outline. A
+                # perimeter sort would hand discretize_wires_to_polygon the hole as the
+                # exterior and rebuild the part inside out (RLF-001).
+                wires.sort(key=lambda w: w.BoundBox.XLength * w.BoundBox.YLength, reverse=True)
                 
                 final_poly = shape_processor.discretize_wires_to_polygon(wires, deflection)
                 if final_poly:
@@ -248,10 +336,13 @@ class ShapePreparer:
                     temp_shape_wrapper.source_centroid = temp_container.SourceCentroid
                     self.processed_shape_cache[cache_key] = copy.deepcopy(temp_shape_wrapper)
             except Exception as e:
-                FreeCAD.Console.PrintWarning(f"Shape reload failed for '{label}': {e}\n{traceback.format_exc()}. Recalculating.\n")
+                nw_logger.warn(f"Shape reload failed for '{label}': {e}\n{traceback.format_exc()}. Recalculating.")
                 temp_shape_wrapper = None
         
-        if not temp_shape_wrapper:
+        # A stale outline skips this fallback: the reproject below builds the wrapper itself.
+        # Running both would build the outline twice and overwrite temp_container.SourceCentroid
+        # before the reproject adds its delta to it.
+        if not temp_shape_wrapper and not stale:
             temp_shape_wrapper = Shape(temp_master_obj)
             shape_processor.create_single_nesting_part(temp_shape_wrapper, temp_master_obj, spacing, deflection, simplification, verbose=verbose)
             # Update the container's SourceCentroid with the recalculated value
@@ -259,36 +350,98 @@ class ShapePreparer:
                 temp_container.SourceCentroid = temp_shape_wrapper.source_centroid
             self.processed_shape_cache[cache_key] = copy.deepcopy(temp_shape_wrapper)
 
+        # The table's Up Dir wins over the one saved with the layout (RUP-001). The saved
+        # container is the one whose UpVector was stamped when the layout was committed;
+        # write_master_metadata has already overwritten temp_container with the new one.
+        new_up = (FreeCAD.Vector(0, 0, 1) if isinstance(part_params, tuple)
+                  else FreeCAD.Vector(part_params.get('up_vector', FreeCAD.Vector(0, 0, 1))))
+        saved_up = FreeCAD.Vector(getattr(original_container, "UpVector", FreeCAD.Vector(0, 0, 1)))
+        if (new_up - saved_up).Length > 1e-9 or stale:
+            temp_shape_wrapper = self._reproject_reloaded_master(
+                temp_master_obj, temp_container, new_up, spacing, deflection, simplification,
+                verbose=verbose)
+            self.processed_shape_cache[cache_key] = copy.deepcopy(temp_shape_wrapper)
+
+        if stale:
+            self._rebuilt_outlines.append((original_label, mismatch))
+        write_outline_stamp(temp_container, spacing, deflection, simplification)
+
         return temp_master_obj, temp_shape_wrapper
+
+    def _reproject_reloaded_master(self, temp_master_obj, temp_container, up_vector,
+                                   spacing, deflection, simplification, verbose=False):
+        """Re-projects a reloaded master for a changed up vector (RUP-001).
+
+        temp_master_obj is a copy of a saved master: the source geometry centred on its
+        old pivot, with the OLD up rotation held in its Placement. Clearing that
+        Placement recovers the unrotated geometry, so the new outline, pivot and
+        rotation are derived without the source object. The result matches a fresh
+        nest of the source at up_vector.
+
+        Returns the new Shape wrapper. temp_container.SourceCentroid is moved by the
+        same amount the geometry is re-centred by.
+        """
+        base = temp_master_obj.Shape.copy()
+        base.Placement = FreeCAD.Placement()
+        temp_master_obj.Placement = FreeCAD.Placement()
+        temp_master_obj.Shape = base
+
+        wrapper = Shape(temp_master_obj)
+        shape_processor.create_single_nesting_part(
+            wrapper, temp_master_obj, spacing, deflection, simplification, up_vector,
+            verbose=verbose)
+
+        # wrapper.source_centroid is the new pivot in the saved geometry's own frame.
+        delta = wrapper.source_centroid
+        temp_master_obj.Shape = self._center_3d_shape(temp_master_obj, base.copy(), delta)
+        temp_master_obj.Placement = FreeCAD.Placement(
+            FreeCAD.Vector(0, 0, 0), get_up_vector_rotation(up_vector))
+
+        temp_container.SourceCentroid = temp_container.SourceCentroid + delta
+        wrapper.source_centroid = temp_container.SourceCentroid
+
+        # The saved outline is for the old vector: replace it.
+        old_boundary = getattr(temp_master_obj, "BoundaryObject", None)
+        if old_boundary:
+            self.doc.removeObject(old_boundary.Name)
+        if not hasattr(temp_master_obj, "ShowBounds"):
+            temp_master_obj.addProperty("App::PropertyBool", "ShowBounds", "Display", "").ShowBounds = False
+        if not hasattr(temp_master_obj, "BoundaryObject"):
+            temp_master_obj.addProperty("App::PropertyLink", "BoundaryObject", "Nesting", "")
+        self._create_boundary_object(temp_container, temp_master_obj, wrapper, verbose)
+        return wrapper
 
     def _handle_new_master(self, master_obj, label, quantities, temp_shape_wrapper, spacing, deflection, simplification, cache_key, master_shapes_group, is_reloading, verbose=False):
         if not temp_shape_wrapper:
-            # Get up_direction for initial processing
-            part_params = quantities.get(label, {'up_direction': 'Z+'})
-            up_direction = 'Z+' if isinstance(part_params, tuple) else part_params.get('up_direction', 'Z+')
+            # Get up_vector for initial processing
+            part_params = quantities.get(label, {'up_vector': FreeCAD.Vector(0, 0, 1)})
+            up_vector = FreeCAD.Vector(0, 0, 1) if isinstance(part_params, tuple) else part_params.get('up_vector', FreeCAD.Vector(0, 0, 1))
             
             temp_shape_wrapper = Shape(master_obj)
-            shape_processor.create_single_nesting_part(temp_shape_wrapper, master_obj, spacing, deflection, simplification, up_direction, verbose=verbose)
+            shape_processor.create_single_nesting_part(temp_shape_wrapper, master_obj, spacing, deflection, simplification, up_vector, verbose=verbose)
             self.processed_shape_cache[cache_key] = copy.deepcopy(temp_shape_wrapper)
 
         if temp_shape_wrapper.source_centroid is not None:
             source_centroid = temp_shape_wrapper.source_centroid
         else:
-            # Fallback: calculate from shape bounding box
-            temp_shape = master_obj.Shape.copy()
-            if master_obj.Placement and not master_obj.Placement.isIdentity():
-                temp_shape.transformShape(master_obj.Placement.Matrix)
-            bb = temp_shape.BoundBox
+            # Fallback: calculate from shape bounding box of world shape
+            # (including parents' placement; GLB-001).
+            bb = world_shape(master_obj).BoundBox
             source_centroid = FreeCAD.Vector((bb.XMin + bb.XMax) / 2, (bb.YMin + bb.YMax) / 2, (bb.ZMin + bb.ZMax) / 2)
 
-        master_container, up_direction = self._create_master_container(label, quantities, source_centroid)
-        
-        original_shape = master_obj.Shape.copy()
+        master_container, up_vector = self._create_master_container(label, quantities, source_centroid)
+        # The outline built above (here or from processed_shape_cache, same settings in the key).
+        write_outline_stamp(master_container, spacing, deflection, simplification)
+
+        original_shape = world_shape(master_obj)
         if verbose:
-            FreeCAD.Console.PrintMessage(f"  -> Creating master for '{label}' (type: {master_obj.TypeId}) with up_direction='{up_direction}'\n")
+            nw_logger.info(f"  -> Creating master for '{label}' (type: {master_obj.TypeId}) with up_vector='{up_vector}'")
         
         if master_obj.isDerivedFrom("Part::Part2DObject"):
-            plc = master_obj.Placement
+            # Edge points and curve centres of original_shape are already in world
+            # coordinates (including parents' placement; GLB-001), so the rebuild
+            # applies no further placement.
+            plc = FreeCAD.Placement()
             offset = FreeCAD.Vector(source_centroid.x, source_centroid.y, source_centroid.z)
             original_shape = self._rebuild_2d_shape(master_obj, original_shape, source_centroid, plc, offset, verbose, label)
         else:
@@ -302,7 +455,7 @@ class ShapePreparer:
         if not hasattr(master_shape_obj, "BoundaryObject"):
             master_shape_obj.addProperty("App::PropertyLink", "BoundaryObject", "Nesting", "")
         
-        master_shape_obj.Placement = FreeCAD.Placement(FreeCAD.Vector(0, 0, 0), get_up_direction_rotation(up_direction))
+        master_shape_obj.Placement = FreeCAD.Placement(FreeCAD.Vector(0, 0, 0), get_up_vector_rotation(up_vector))
 
         self._create_boundary_object(master_container, master_shape_obj, temp_shape_wrapper, verbose)
         master_shapes_group.addObject(master_container)
@@ -313,12 +466,12 @@ class ShapePreparer:
         """Creates the App::Part container and populates it with metadata properties."""
         master_container = self.doc.addObject("App::Part", f"master_{label}")
         
-        part_params = quantities.get(label, {'quantity': 1, 'up_direction': 'Z+', 'fill_sheet': False})
+        part_params = quantities.get(label, {'quantity': 1, 'up_vector': FreeCAD.Vector(0, 0, 1), 'fill_sheet': False})
         if isinstance(part_params, tuple):
-            quantity, up_direction, fill_sheet = part_params[0], 'Z+', False
+            quantity, up_vector, fill_sheet = part_params[0], FreeCAD.Vector(0, 0, 1), False
         else:
             quantity = part_params.get('quantity', 1)
-            up_direction = part_params.get('up_direction', 'Z+')
+            up_vector = part_params.get('up_vector', FreeCAD.Vector(0, 0, 1))
             fill_sheet = part_params.get('fill_sheet', False)
         
         write_master_metadata(master_container, part_params)
@@ -327,50 +480,42 @@ class ShapePreparer:
         if hasattr(master_container, "ViewObject"):
             master_container.ViewObject.Visibility = True
             
-        return master_container, up_direction
+        return master_container, up_vector
 
     def _rebuild_2d_shape(self, master_obj, original_shape, center_point, plc, offset, verbose, label):
-        """Rebuilds 2D shape by transforming each edge's curve parameters to preserve smooth curves."""
+        """Rebuilds a 2D shape as one face with its holes, every curve kept exact.
+
+        Each edge is copied and moved rather than re-derived from its endpoints, so a
+        B-spline, Bezier or ellipse arc stays that curve (a straight chord before
+        ISK-002). The edges are chained into loops and the bullseye face maker nests
+        them, so holes survive; one Part.Wire of all edges failed for any sketch with
+        a hole and fell back to the first wire alone.
+        """
         try:
-            new_edges = []
+            edges = []
             for edge in original_shape.Edges:
-                curve = edge.Curve
-                if hasattr(curve, 'Radius') and hasattr(curve, 'Center'):
-                    # Circle or Arc: transform center, preserve radius and smoothness
-                    world_center = plc.multVec(curve.Center)
-                    new_center = world_center - offset
-                    new_axis = plc.Rotation.multVec(curve.Axis)
-                    if edge.isClosed():
-                        new_edges.append(Part.makeCircle(curve.Radius, new_center, new_axis))
-                    else:
-                        c = Part.Circle(new_center, new_axis, curve.Radius)
-                        new_edges.append(c.toShape(edge.FirstParameter, edge.LastParameter))
-                elif len(edge.Vertexes) >= 2:
-                    # Line: transform endpoints
-                    p1 = plc.multVec(edge.Vertexes[0].Point) - offset
-                    p2 = plc.multVec(edge.Vertexes[1].Point) - offset
-                    new_edges.append(Part.makeLine(p1, p2))
-                else:
-                    # Fallback: discretize unknown curve types
-                    pts = edge.discretize(Number=72)
-                    transformed = [plc.multVec(p) - offset for p in pts]
-                    for i in range(len(transformed) - 1):
-                        new_edges.append(Part.makeLine(transformed[i], transformed[i + 1]))
-            
-            if new_edges:
-                wire = Part.Wire(new_edges)
-                try:
-                    rebuilt_shape = Part.Face(wire)
-                except Exception:
-                    rebuilt_shape = Part.Compound([wire])
+                moved = edge.copy()
+                moved.transformShape(plc.Matrix)
+                moved.translate(offset.negative())
+                edges.append(moved)
+            groups = Part.sortEdges(edges, 0.01)
+            for group in groups:
+                for e in group:
+                    e.fixTolerance(0.01)
+            wires = [Part.Wire(group) for group in groups]
+            closed = [w for w in wires if w.isClosed()]
+            if closed:
+                rebuilt_shape = Part.makeFace(closed, "Part::FaceMakerBullseye")
                 if verbose:
-                    FreeCAD.Console.PrintMessage(f"     Rebuilt 2D shape with smooth curves\n")
+                    nw_logger.info(f"     Rebuilt 2D shape: {len(closed)} loop(s), curves kept")
                 return rebuilt_shape
+            if wires:
+                nw_logger.warn(f"     '{label}' has no closed loop; using its open wires as-is.")
+                return Part.Compound(wires)
         except Exception as e:
-            FreeCAD.Console.PrintWarning(f"     Curve preservation unsuccessful for '{label}': {e}. Using polygon approximation.\n")
-            # Fallback: discretize to polygon
+            nw_logger.warn(f"     Curve preservation unsuccessful for '{label}': {e}. Using polygon approximation.")
             new_wires = []
-            for wire in master_obj.Shape.Wires:
+            for wire in original_shape.Wires:
                 pts = wire.discretize(Number=72)
                 if len(pts) > 2:
                     transformed = [plc.multVec(p) - offset for p in pts]
@@ -379,18 +524,32 @@ class ShapePreparer:
                     new_wires.append(Part.makePolygon(transformed))
             if new_wires:
                 try:
-                    return Part.Face(new_wires[0])
-                except Exception:
+                    return Part.makeFace(new_wires, "Part::FaceMakerBullseye")
+                except Exception as e:
+                    nw_logger.debug(f"[ShapePreparer] Face creation failed, falling back to Compound wires: {e}")
                     return Part.Compound(new_wires)
         return original_shape
 
+
     def _center_3d_shape(self, master_obj, original_shape, center_point):
-        """Centers regular Part objects using combined transformGeometry (Placement + centering)."""
+        """Bakes the source's world placement and the centring into the geometry.
+
+        original_shape is master_obj.Shape.copy(), which already carries
+        master_obj.Placement as its own Placement. The caller then overwrites the
+        feature's Placement with the up-vector rotation, so the Placement is
+        moved into the matrix and cleared here (SRC-001).
+
+        transformShape keeps lines and circles exact. transformGeometry turned every
+        edge into a B-spline, which reached the DXF as SPLINE entities that some
+        importers drop, and approximated every circle (XFM-001).
+        """
+        world_plc = original_shape.Placement
+        original_shape.Placement = FreeCAD.Placement()
         combined_mat = FreeCAD.Matrix()
         combined_mat.move(center_point.negative())
-        if master_obj.Placement and not master_obj.Placement.isIdentity():
-            combined_mat = combined_mat.multiply(master_obj.Placement.Matrix)
-        return original_shape.transformGeometry(combined_mat)
+        combined_mat = combined_mat.multiply(world_plc.Matrix)
+        original_shape.transformShape(combined_mat, True)
+        return original_shape
 
     def _create_boundary_object(self, master_container, master_shape_obj, temp_shape_wrapper, verbose):
         """Creates the boundary shape object from the temp_shape_wrapper and adds it to the master_container."""
@@ -408,7 +567,7 @@ class ShapePreparer:
                 if hasattr(boundary_obj, "ViewObject"): 
                     boundary_obj.ViewObject.Visibility = True
                 if verbose:
-                    FreeCAD.Console.PrintMessage(f"     Bounds centroid from polygon: {temp_shape_wrapper.polygon.centroid}\n")
+                    nw_logger.info(f"     Bounds centroid from polygon: {temp_shape_wrapper.polygon.centroid}")
 
     def _arrange_masters(self, masters_to_place, spacing):
         masters_to_place.sort(key=lambda item: item[1].area, reverse=True)
@@ -444,6 +603,21 @@ class ShapePreparer:
             # Move cursor past this shape
             cursor_x += width + spacing
 
+    @staticmethod
+    def _geometry_type_label(label, polygon):
+        """The part type's cache identity: its label plus a hash of its outline.
+
+        Shape.nfp_cache survives from one run to the next, and its key is built from
+        type_label. A label alone says nothing about the outline, so a changed Up Dir
+        (or an edited source) reused another outline's NFPs and stacked the parts
+        (NFC-001). The hash makes the key differ whenever the outline does, and stay the
+        same, so the cache stays warm, when it does not.
+        """
+        if polygon is None:
+            return label
+        digest = hashlib.sha1(shapely.to_wkb(polygon), usedforsecurity=False).hexdigest()[:10]
+        return f"{label}@{digest}"
+
     def _create_nesting_instances(self, master_shapes_map, quantities, master_shape_obj_map, master_geometry_cache, ui_settings, parts_group):
         parts_to_nest = []
         parts_to_place_group = parts_group
@@ -456,14 +630,16 @@ class ShapePreparer:
         verbose = ui_settings.get('verbose', False)
 
         def _spawn_factory(original_obj, master_wrapper, lookup_label,
-                           part_rotation_steps, fill_sheet, up_direction,
-                           master_shape_obj, master_container):
+                           part_rotation_steps, fill_sheet, up_vector,
+                           master_shape_obj, master_container, type_label):
             """Binds one part type's parameters into a dedicated closure scope.
 
             make_instance is handed out as spawn_next and called long after the
             master-shapes loop has moved on — defining it directly in the loop
             body would late-bind every spawner to the LAST type's variables.
-            Each factory call also gets its own instance counter.
+            Each factory call also gets its own instance counter. type_label is the
+            part type's cache identity (label plus outline hash), shared by every
+            instance of this master.
             """
             next_instance_num = [0]
 
@@ -480,12 +656,20 @@ class ShapePreparer:
                 shape_instance.source_centroid = master_wrapper.source_centroid
                 shape_instance.spacing = spacing
 
+                # Part of the NFP cache key (MinkowskiEngine._nfp_cache_key,
+                # enumerate_nfp_jobs). Left unset, every instance carries
+                # Shape.__init__'s 0.05 / 1.0 and the cache stops telling
+                # one Curve Angle or Simplification setting from another.
+                shape_instance.deflection = master_wrapper.deflection
+                shape_instance.simplification = master_wrapper.simplification
+
                 shape_instance.instance_num = i
                 shape_instance.id = f"{lookup_label}_{i}"
                 shape_instance.master_label = lookup_label  # type identity — never parse .id
+                shape_instance.type_label = type_label
                 shape_instance.rotation_steps = part_rotation_steps
                 shape_instance.fill_sheet = as_fill
-                shape_instance.up_direction = up_direction
+                shape_instance.up_vector = up_vector
                 # The simulation highlighter needs the row this instance came
                 # from; it must never go looking for it by label (see
                 # nesting_logic._find_master_container_for_part).
@@ -497,8 +681,8 @@ class ShapePreparer:
                 part_copy.Placement = master_shape_obj.Placement
 
                 # Debug: Check what geometry we're getting
-                if verbose and up_direction != "Z+" and up_direction is not None:
-                    FreeCAD.Console.PrintMessage(f"     Part copy {shape_instance.id}: BoundBox={part_copy.Shape.BoundBox}\n")
+                if verbose and up_vector is not None:
+                    nw_logger.info(f"     Part copy {shape_instance.id}: BoundBox={part_copy.Shape.BoundBox}")
 
                 # Copy boundary if exists
                 if hasattr(master_shape_obj, "BoundaryObject") and master_shape_obj.BoundaryObject:
@@ -533,7 +717,7 @@ class ShapePreparer:
             quantity = part_params.get('quantity', 0)
             part_rotation_steps = part_params.get('rotation_steps', global_rotation_steps)
             fill_sheet = part_params.get('fill_sheet', False)
-            up_direction = part_params.get('up_direction', 'Z+')
+            up_vector = part_params.get('up_vector', FreeCAD.Vector(0, 0, 1))
             
             master_shape_obj = master_shape_obj_map.get(id(original_obj))
             master_wrapper = master_geometry_cache.get(id(original_obj))
@@ -543,9 +727,14 @@ class ShapePreparer:
 
             master_container = master_shape_obj.InList[0] if master_shape_obj.InList else None
 
+            type_label = self._geometry_type_label(
+                lookup_label,
+                master_wrapper.original_polygon if master_wrapper.original_polygon is not None
+                else master_wrapper.polygon)
+
             make_instance = _spawn_factory(
                 original_obj, master_wrapper, lookup_label, part_rotation_steps,
-                fill_sheet, up_direction, master_shape_obj, master_container
+                fill_sheet, up_vector, master_shape_obj, master_container, type_label
             )
             # The quantity is a requirement even when Fill is on: those copies
             # are regular parts the GA arranges with everything else. Fill only
